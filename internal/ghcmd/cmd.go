@@ -130,6 +130,16 @@ func Main() exitCode {
 	// Complete and send events even when returning before Cobra reaches RunE.
 	defer telemetryService.Finish()
 
+	if cfgErr == nil {
+		cfg.Authentication().SetTelemetryRecorder(telemetryService)
+	}
+
+	// Show authentication warnings, such as a skipped token refresh, even when the command succeeds, so the user (or a
+	// calling agent) can fix the cause before the token stops working.
+	if cfgErr == nil {
+		defer printAuthWarnings(stderr, ioStreams.ColorScheme(), cfg.Authentication())
+	}
+
 	cmdFactory := factory.New(buildVersion, string(invokingAgent), cfgFunc, ioStreams, ghExecutablePath, telemetryService)
 
 	ctx := context.Background()
@@ -180,6 +190,10 @@ func Main() exitCode {
 	if len(expandedArgs) >= 2 && expandedArgs[0] == "help" && isExtensionCommand(rootCmd, expandedArgs[1:]) {
 		expandedArgs = expandedArgs[1:]
 		expandedArgs = append(expandedArgs, "--help")
+	}
+
+	if cfgErr == nil {
+		cfg.Authentication().SetTelemetryCommand(telemetryCommandPath(rootCmd, expandedArgs))
 	}
 
 	rootCmd.SetArgs(expandedArgs)
@@ -267,6 +281,25 @@ func isExtensionCommand(rootCmd *cobra.Command, args []string) bool {
 	return err == nil && c != nil && c.GroupID == "extension"
 }
 
+// refreshTelemetryCommands lists the commands reported by name with token refresh attempts. They are the commands that
+// refresh a token directly rather than through the HTTP client.
+var refreshTelemetryCommands = []string{
+	"gh auth git-credential",
+	"gh auth refresh", // While discovering the current token's scopes before re-authenticating.
+	"gh auth status",
+	"gh auth token",
+}
+
+// telemetryCommandPath returns the path of the command that args resolve to when it is in refreshTelemetryCommands,
+// and "other" for any other command, including extensions, aliases, and arguments that resolve to no command.
+func telemetryCommandPath(rootCmd *cobra.Command, args []string) string {
+	c, _, err := rootCmd.Find(args)
+	if err == nil && c != nil && slices.Contains(refreshTelemetryCommands, c.CommandPath()) {
+		return c.CommandPath()
+	}
+	return "other"
+}
+
 // printError writes err to out, followed by usage information when the error
 // is the result of command misuse. When fullHelp is set the complete help text
 // is written instead of the terse usage string, giving AI agents the examples,
@@ -306,12 +339,20 @@ func authRecoveryCommand(cfg gh.Config, httpErr api.HTTPError) string {
 	}
 
 	hostname := ghauth.NormalizeHostname(httpErr.RequestURL.Hostname())
-	token, source := cfg.Authentication().ActiveToken(hostname)
-	if shared.AuthTokenRefreshable(token, source) {
+	cred := cfg.Authentication().ActiveToken(hostname)
+	if shared.AuthTokenRefreshable(cred.Token, cred.Source) {
 		return fmt.Sprintf("gh auth refresh -h %s", hostname)
 	}
 
 	return fmt.Sprintf("gh auth login -h %s", hostname)
+}
+
+// printAuthWarnings writes each warning recorded by authCfg to w, prefixed with a warning icon.
+func printAuthWarnings(w io.Writer, cs *iostreams.ColorScheme, authCfg gh.AuthConfig) {
+	for _, warning := range authCfg.Warnings() {
+		// Indent continuation lines so a multi-line warning reads as one item.
+		fmt.Fprintf(w, "%s %s\n", cs.WarningIcon(), strings.ReplaceAll(warning, "\n", "\n  "))
+	}
 }
 
 func checkForUpdate(ctx context.Context, f *cmdutil.Factory, currentVersion string) (*update.ReleaseInfo, error) {

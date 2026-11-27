@@ -10,6 +10,7 @@ import (
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/prompter"
 	"github.com/cli/cli/v2/internal/telemetry"
+	"github.com/cli/cli/v2/pkg/cmd/skills/install"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/httpmock"
 	"github.com/cli/cli/v2/pkg/iostreams"
@@ -463,6 +464,70 @@ func TestExtractSkillInfo(t *testing.T) {
 	}
 }
 
+func TestInstallCommandArgs(t *testing.T) {
+	tests := []struct {
+		name       string
+		resultPath string
+		wantSkill  string
+		want       []string
+	}{
+		{
+			name:       "namespaced skill",
+			resultPath: "skills/monalisa/code-review/SKILL.md",
+			wantSkill:  "skills/monalisa/code-review",
+			want: []string{
+				"skills", "install",
+				"--agent", "github-copilot",
+				"--scope", "project",
+				"--",
+				"org/repo", "skills/monalisa/code-review",
+			},
+		},
+		{
+			name:       "flag-like result path",
+			resultPath: "--option/skills/monalisa/code-review/SKILL.md",
+			wantSkill:  "--option/skills/monalisa/code-review",
+			want: []string{
+				"skills", "install",
+				"--agent", "github-copilot",
+				"--scope", "project",
+				"--",
+				"org/repo", "--option/skills/monalisa/code-review",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			results := deduplicateResults([]codeSearchItem{{
+				Path:       tt.resultPath,
+				Repository: codeSearchRepository{FullName: "org/repo"},
+			}})
+			require.Len(t, results, 1)
+
+			args := installCommandArgs(results[0], "github-copilot", "project")
+			assert.Equal(t, tt.want, args)
+
+			var installOpts *install.InstallOptions
+			cmd := install.NewCmdInstall(&cmdutil.Factory{}, &telemetry.NoOpService{}, func(opts *install.InstallOptions) error {
+				installOpts = opts
+				return nil
+			})
+			cmd.SetArgs(args[2:])
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+
+			_, err := cmd.ExecuteC()
+			require.NoError(t, err)
+			require.NotNil(t, installOpts)
+			assert.Equal(t, "org/repo", installOpts.SkillSource)
+			assert.Equal(t, tt.wantSkill, installOpts.SkillName)
+			assert.Equal(t, "github-copilot", installOpts.Agent)
+			assert.Equal(t, "project", installOpts.Scope)
+		})
+	}
+}
+
 func TestFilterByRelevance(t *testing.T) {
 	skills := []skillResult{
 		{Repo: "org/repo1", Owner: "org", RepoName: "repo1", SkillName: "terraform"},
@@ -651,4 +716,35 @@ func TestSearchRun_TelemetryRecordsInstallFromResults(t *testing.T) {
 		"skill_search_install must not record the search query")
 	assert.Empty(t, installEvent.Dimensions["owner"],
 		"skill_search_install must not record the search owner filter")
+}
+
+func TestRenderTableEscapesDescriptionControlCharacters(t *testing.T) {
+	ios, _, stdout, _ := iostreams.Test()
+	skills := []skillResult{{Repo: "monalisa/skills", SkillName: "poc", Description: "a\x1b[31mb"}}
+
+	require.NoError(t, renderTable(ios, skills))
+
+	assert.NotContains(t, stdout.String(), "\x1b")
+	assert.Contains(t, stdout.String(), "a^[[31mb")
+}
+
+func TestPromptInstallEscapesDescriptionControlCharacters(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	var gotOptions []string
+	opts := &SearchOptions{
+		IO: ios,
+		Prompter: &prompter.PrompterMock{
+			MultiSelectFunc: func(_ string, _ []string, options []string) ([]int, error) {
+				gotOptions = options
+				return nil, nil
+			},
+		},
+	}
+	skills := []skillResult{{Repo: "monalisa/skills", SkillName: "poc", Description: "a\x1b[31mb"}}
+
+	require.NoError(t, promptInstall(opts, skills))
+
+	require.Len(t, gotOptions, 1)
+	assert.NotContains(t, gotOptions[0], "\x1b")
+	assert.Contains(t, gotOptions[0], "a^[[31mb")
 }

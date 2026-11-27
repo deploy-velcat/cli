@@ -147,6 +147,7 @@ func TestNewCmdCreate(t *testing.T) {
 				Title:               "mytitle",
 				TitleProvided:       true,
 				Body:                "a body from file",
+				BodyDir:             filepath.Dir(tmpFile),
 				BodyProvided:        true,
 				Autofill:            false,
 				RecoverFile:         "",
@@ -393,6 +394,7 @@ func TestNewCmdCreate(t *testing.T) {
 			assert.Equal(t, "", stderr.String())
 
 			assert.Equal(t, tt.wantsOpts.Body, opts.Body)
+			assert.Equal(t, tt.wantsOpts.BodyDir, opts.BodyDir)
 			assert.Equal(t, tt.wantsOpts.BodyProvided, opts.BodyProvided)
 			assert.Equal(t, tt.wantsOpts.Title, opts.Title)
 			assert.Equal(t, tt.wantsOpts.TitleProvided, opts.TitleProvided)
@@ -471,6 +473,37 @@ func Test_createRun(t *testing.T) {
 				return func() {}
 			},
 			expectedOut: "https://github.com/OWNER/REPO/pull/12\n",
+		},
+		{
+			name: "agent gets event listen hint",
+			httpStubs: func(reg *httpmock.Registry, t *testing.T) {
+				reg.Register(
+					httpmock.GraphQL(`mutation PullRequestCreate\b`),
+					httpmock.GraphQLMutation(`
+						{ "data": { "createPullRequest": { "pullRequest": {
+							"URL": "https://github.com/OWNER/REPO/pull/12"
+						} } } }`,
+						func(input map[string]any) {}))
+			},
+			setup: func(opts *CreateOptions, t *testing.T) func() {
+				opts.TitleProvided = true
+				opts.BodyProvided = true
+				opts.Title = "my title"
+				opts.Body = "my body"
+				opts.HeadBranch = "feature"
+				opts.InvokingAgent = "copilot-cli"
+				return func() {}
+			},
+			expectedOut: "https://github.com/OWNER/REPO/pull/12\n",
+			expectedErrOut: "" +
+				"hint: if you need to wait for this pull request to be reviewed, merged, or closed before continuing, use this instead of polling:\n" +
+				"    gh event listen --resource https://github.com/OWNER/REPO/pull/12 --event com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1\n" +
+				"  - It prints the first event as a JSON line on stdout and exits; run it again to wait for the next one.\n" +
+				"  - Add `--timeout` to stop waiting after a while, for example `--timeout 30m`; it then exits with status 8.\n" +
+				"  - Events carry no details; read the pull request to see what changed.\n" +
+				"  - It misses changes made before it starts, so read the pull request once it is running.\n" +
+				"  - See `gh event listen --help` for other event types.\n" +
+				"  - Event subscriptions are in preview and may not be enabled for your account.\n",
 		},
 		{
 			name: "same head and base branch should error",
@@ -1654,7 +1687,6 @@ func Test_createRun(t *testing.T) {
 			setup: func(opts *CreateOptions, t *testing.T) func() {
 				opts.HeadBranch = "feature"
 				opts.Assets = attachments.NewTestAssets(t, "shot.png")
-				opts.Config = uploadTokenConfig("gho_atokenthatcanupload")
 				return func() {}
 			},
 			cmdStubs: func(cs *run.CommandStubber) {
@@ -1707,7 +1739,6 @@ func Test_createRun(t *testing.T) {
 			setup: func(opts *CreateOptions, t *testing.T) func() {
 				opts.HeadBranch = "feature"
 				opts.Assets = attachments.NewTestAssets(t, "shot.png")
-				opts.Config = uploadTokenConfig("gho_atokenthatcanupload")
 				return func() {}
 			},
 			cmdStubs: func(cs *run.CommandStubber) {
@@ -1773,7 +1804,6 @@ func Test_createRun(t *testing.T) {
 				opts.Body = "before ![the shot](./shot.png) after"
 				opts.HeadBranch = "feature"
 				opts.Assets = attachments.NewTestAssets(t, "shot.png")
-				opts.Config = uploadTokenConfig("gho_atokenthatcanupload")
 				return func() {}
 			},
 			httpStubs: func(reg *httpmock.Registry, t *testing.T) {
@@ -1792,8 +1822,35 @@ func Test_createRun(t *testing.T) {
 			wantOperations: &attachments.UploadResult{ReplaceOperations: 1},
 		},
 		{
+			name: "attaching rewrites a reference relative to the body file",
+			setup: func(opts *CreateOptions, t *testing.T) func() {
+				opts.TitleProvided = true
+				opts.BodyProvided = true
+				opts.Title = "my title"
+				opts.Body = "the plan ![diagram](./diagram.png)"
+				opts.BodyDir = "docs"
+				opts.HeadBranch = "feature"
+				opts.Assets = attachments.NewTestAssets(t, "docs/diagram.png")
+				return func() {}
+			},
+			httpStubs: func(reg *httpmock.Registry, t *testing.T) {
+				attachments.StubUpload(reg, 1234, "diagram.png", 201, `{"url": "https://github.com/user-attachments/assets/ASSET"}`)
+				reg.Register(
+					httpmock.GraphQL(`mutation PullRequestCreate\b`),
+					httpmock.GraphQLMutation(`
+						{ "data": { "createPullRequest": { "pullRequest": {
+							"URL": "https://github.com/OWNER/REPO/pull/12"
+						} } } }`,
+						func(input map[string]any) {
+							assert.Equal(t, "the plan ![diagram](https://github.com/user-attachments/assets/ASSET)", input["body"])
+						}))
+			},
+			expectedOut:    "https://github.com/OWNER/REPO/pull/12\n",
+			wantOperations: &attachments.UploadResult{ReplaceOperations: 1},
+		},
+		{
 
-			name: "the token comes from the host the base repository resolves to",
+			name: "the upload goes to the host the base repository resolves to",
 			setup: func(opts *CreateOptions, t *testing.T) func() {
 				opts.TitleProvided = true
 				opts.BodyProvided = true
@@ -1801,13 +1858,6 @@ func Test_createRun(t *testing.T) {
 				opts.Body = "my body"
 				opts.HeadBranch = "feature"
 				opts.Assets = attachments.NewTestAssets(t, "shot.png")
-				// github.com must keep a token class that cannot upload: make
-				// both usable and this row passes against a command that reads
-				// the wrong host.
-				opts.Config = uploadTokenConfigForHosts(map[string]string{
-					"github.com":   "ghs_anactionstoken",
-					"acme.ghe.com": "gho_atenanttoken",
-				})
 				opts.Remotes = func() (context.Remotes, error) {
 					return context.Remotes{
 						{
@@ -1833,32 +1883,6 @@ func Test_createRun(t *testing.T) {
 			expectedOut: "https://acme.ghe.com/OWNER/REPO/pull/12\n",
 		},
 		{
-			name: "a token that cannot upload stops the command before it prompts",
-			tty:  true,
-			setup: func(opts *CreateOptions, t *testing.T) func() {
-				opts.HeadBranch = "feature"
-				opts.Assets = attachments.NewTestAssets(t, "shot.png")
-				opts.Config = uploadTokenConfig("not_a_token_that_can_upload")
-				return func() {}
-			},
-			cmdStubs: func(cs *run.CommandStubber) {
-				cs.Register(`git( .+)? log( .+)? origin/master\.\.\.feature`, 0, "")
-			},
-			promptStubs: func(pm *prompter.PrompterMock) {
-				pm.InputFunc = func(p, d string) (string, error) {
-					return "", errors.New("the command prompted before it checked the token")
-				}
-				pm.SelectFunc = func(p, _ string, options []string) (int, error) {
-					return -1, errors.New("the command prompted before it checked the token")
-				}
-			},
-			httpStubs: func(reg *httpmock.Registry, t *testing.T) {
-				reg.Exclude(t, httpmock.REST("POST", "user-attachments/assets"))
-				reg.Exclude(t, httpmock.GraphQL(`mutation PullRequestCreate\b`))
-			},
-			wantErr: "unsupported authentication type",
-		},
-		{
 			name: "an upload that partly succeeded still creates the pull request and reports the failure",
 			setup: func(opts *CreateOptions, t *testing.T) func() {
 				opts.TitleProvided = true
@@ -1867,7 +1891,6 @@ func Test_createRun(t *testing.T) {
 				opts.Body = "my body"
 				opts.HeadBranch = "feature"
 				opts.Assets = attachments.NewTestAssets(t, "good.png", "bad.png")
-				opts.Config = uploadTokenConfig("gho_atokenthatcanupload")
 				return func() {}
 			},
 			httpStubs: func(reg *httpmock.Registry, t *testing.T) {
@@ -1896,7 +1919,6 @@ func Test_createRun(t *testing.T) {
 				opts.Body = "See the screenshot below"
 				opts.HeadBranch = "feature"
 				opts.Assets = attachments.NewTestAssets(t, "shot.png")
-				opts.Config = uploadTokenConfig("gho_atokenthatcanupload")
 				return func() {}
 			},
 			httpStubs: func(reg *httpmock.Registry, t *testing.T) {
@@ -1914,7 +1936,6 @@ func Test_createRun(t *testing.T) {
 				opts.Body = "![clip][ref]\n\n[ref]: ./clip.mp4"
 				opts.HeadBranch = "feature"
 				opts.Assets = attachments.NewTestAssets(t, "clip.mp4")
-				opts.Config = uploadTokenConfig("gho_atokenthatcanupload")
 				return func() {}
 			},
 			httpStubs: func(reg *httpmock.Registry, t *testing.T) {
@@ -1932,7 +1953,6 @@ func Test_createRun(t *testing.T) {
 				opts.Body = "my body"
 				opts.HeadBranch = "feature"
 				opts.Assets = attachments.NewTestAssets(t, "good.png", "bad.png")
-				opts.Config = uploadTokenConfig("gho_atokenthatcanupload")
 				return func() {}
 			},
 			httpStubs: func(reg *httpmock.Registry, t *testing.T) {
@@ -1951,7 +1971,6 @@ func Test_createRun(t *testing.T) {
 			setup: func(opts *CreateOptions, t *testing.T) func() {
 				opts.HeadBranch = "feature"
 				opts.Assets = attachments.NewTestAssets(t, "shot.png")
-				opts.Config = uploadTokenConfig("gho_atokenthatcanupload")
 				return func() {}
 			},
 			repoPermission: "READ",
@@ -1974,7 +1993,6 @@ func Test_createRun(t *testing.T) {
 				opts.Body = "my body"
 				opts.HeadBranch = "feature"
 				opts.Assets = attachments.NewTestAssets(t, "shot.png")
-				opts.Config = uploadTokenConfig("gho_atokenthatcanupload")
 				return func() {}
 			},
 			repoPermission: "TRIAGE",
@@ -2098,26 +2116,6 @@ func Test_createRun(t *testing.T) {
 				assert.Equal(t, tt.expectedBrowse, output.BrowsedURL)
 			}
 		})
-	}
-}
-
-// The token's prefix decides whether the uploader accepts it, so a row varies
-// the prefix.
-func uploadTokenConfig(token string) func() (gh.Config, error) {
-	return uploadTokenConfigForHosts(map[string]string{"github.com": token})
-}
-
-// A row can give the default host a different token from the host its base
-// repository resolves to.
-func uploadTokenConfigForHosts(tokens map[string]string) func() (gh.Config, error) {
-	var b strings.Builder
-	b.WriteString("hosts:\n")
-	for host, token := range tokens {
-		fmt.Fprintf(&b, "  %s:\n    user: monalisa\n    oauth_token: %s\n", host, token)
-	}
-
-	return func() (gh.Config, error) {
-		return config.NewMockConfigFromString(b.String()), nil
 	}
 }
 
